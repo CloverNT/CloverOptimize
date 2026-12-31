@@ -1,0 +1,25 @@
+{
+    "name": "clover-optimize",
+    "type": "module",
+    "version": "0.1.0",
+    "private": true,
+    "description": "QQNT 运行时与内存优化插件",
+    "scripts": {
+        "build": "tsup",
+        "build:native": "cmake --build cmake-build-verify --target CloverOptimize CloverOptimizeRenderer -j",
+        "dev": "tsup --watch",
+        "lint": "eslint src tsup.config.ts",
+        "lint:fix": "eslint src tsup.config.ts --fix",
+        "typecheck": "tsc --noEmit",
+        "verify:hooks": "node scripts/verify-jshook-queries.mjs"
+    },
+    "devDependencies": {
+        "@antfu/eslint-config": "^10.0.0",
+        "@clovernt/sdk": "0.0.3",
+        "@types/node": "^22.20.7",
+        "electron": "^37.10.3",
+        "eslint": "^10.16.0",
+        "tsup": "^9.0.0",
+        "typescript": "^6.0.3"
+    }
+}

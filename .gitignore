@@ -1,0 +1,15 @@
+build/
+cmake-build-*/
+dist/
+node_modules/
+.cache/
+.clice/
+.idea/
+.vscode/
+compile_commands.json
+*.etl
+*.user
+*.pdb
+*.ilk
+*.exp
+*.lib

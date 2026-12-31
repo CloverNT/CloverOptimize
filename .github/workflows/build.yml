@@ -1,0 +1,308 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - develop
+    tags:
+      - "v*"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+
+env:
+  LLVM_RELEASE: "22.1.8"
+  LLVM_VERSION: "22"
+
+jobs:
+  js:
+    name: Lint, Audit & Bundle TS
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Lint
+        run: pnpm run lint
+
+      - name: Typecheck
+        run: pnpm run typecheck
+
+      - name: Verify JsHook queries & source hygiene
+        run: pnpm run verify:hooks
+
+      - name: Bundle JS units
+        run: pnpm run build
+
+      - name: Verify ESM bundles
+        run: |
+          set -euo pipefail
+          test -s dist/CloverOptimize/main.js
+          test -s dist/CloverOptimize/renderer.js
+          node --input-type=module --experimental-vm-modules -e '
+            import fs from "node:fs";
+            import vm from "node:vm";
+            for (const p of ["dist/CloverOptimize/main.js", "dist/CloverOptimize/renderer.js"]) {
+              const s = fs.readFileSync(p, "utf8");
+              if (/\*\d+(?:\.background)?\.js\*/.test(s)) throw new Error("Hardcoded chunk number in " + p);
+              new vm.SourceTextModule(s, { identifier: p });
+            }
+          '
+
+      - name: Upload JS bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: CloverOptimize-js-bundle
+          path: dist/CloverOptimize/
+          if-no-files-found: error
+
+  build:
+    name: Build (${{ matrix.target.label }})
+    needs: js
+    outputs:
+      plugin_name: ${{ steps.meta_win.outputs.name || steps.meta_unix.outputs.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - { os: windows, arch: x64,   runner: windows-latest,   label: "Windows x64",   slot: "windows-x64" }
+          - { os: windows, arch: arm64, runner: windows-11-arm,   label: "Windows ARM64", slot: "windows-arm64" }
+          - { os: linux,   arch: x64,   runner: ubuntu-latest,    label: "Linux x64",     slot: "linux-x64" }
+          - { os: linux,   arch: arm64, runner: ubuntu-24.04-arm, label: "Linux ARM64",   slot: "linux-arm64" }
+          - { os: macos,   arch: x64,   runner: macos-26-intel,   label: "macOS x64",     slot: "macos-x64" }
+          - { os: macos,   arch: arm64, runner: macos-26,         label: "macOS ARM64",   slot: "macos-arm64" }
+    runs-on: ${{ matrix.target.runner }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Read manifest (Windows)
+        if: matrix.target.os == 'windows'
+        id: meta_win
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $name = (Get-Content clover.json.in -Raw -Encoding utf8 | ConvertFrom-Json).name
+          "PLUGIN_NAME=$name" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "name=$name" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Read manifest (Unix)
+        if: matrix.target.os != 'windows'
+        id: meta_unix
+        run: |
+          name=$(python3 -c 'import json; print(json.load(open("clover.json.in", encoding="utf-8"))["name"])')
+          echo "PLUGIN_NAME=$name" >> "$GITHUB_ENV"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+
+      - name: Download JS bundle
+        uses: actions/download-artifact@v7
+        with:
+          name: CloverOptimize-js-bundle
+          path: dist/${{ env.PLUGIN_NAME }}
+
+      - uses: lukka/get-cmake@latest
+
+      - name: Set up MSVC (Windows)
+        if: matrix.target.os == 'windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.target.arch == 'arm64' && 'arm64' || 'x64' }}
+
+      - name: Install LLVM (Windows)
+        if: matrix.target.os == 'windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $arch = if ('${{ matrix.target.arch }}' -eq 'arm64') { 'woa64' } else { 'win64' }
+          $url  = "https://github.com/llvm/llvm-project/releases/download/llvmorg-${{ env.LLVM_RELEASE }}/LLVM-${{ env.LLVM_RELEASE }}-$arch.exe"
+          Write-Host "Downloading LLVM from $url"
+          Invoke-WebRequest -Uri $url -OutFile "$env:TEMP\llvm-installer.exe"
+          Start-Process -Wait "$env:TEMP\llvm-installer.exe" -ArgumentList '/S'
+          'C:\Program Files\LLVM\bin' | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Install LLVM + Ninja (Linux)
+        if: matrix.target.os == 'linux'
+        run: |
+          wget -qO /tmp/llvm.sh https://apt.llvm.org/llvm.sh
+          chmod +x /tmp/llvm.sh
+          sudo /tmp/llvm.sh ${{ env.LLVM_VERSION }}
+          sudo apt-get install -y ninja-build binutils
+
+      - name: Install Ninja (macOS)
+        if: matrix.target.os == 'macos'
+        run: command -v ninja >/dev/null 2>&1 || brew install --quiet ninja
+
+      - name: Configure (Windows)
+        if: matrix.target.os == 'windows'
+        run: >-
+          cmake -S . -B build -G Ninja
+          -D CLOVER_RUNTIME_MODE=desktop
+          -D CMAKE_BUILD_TYPE=Release
+          -D CMAKE_C_COMPILER=clang-cl -D CMAKE_CXX_COMPILER=clang-cl
+          -D CLOVER_OPTIMIZE_BUILD_TESTS=ON
+          -D QQNT_SDK_GITHUB_TOKEN=${{ github.token }}
+
+      - name: Configure (Linux)
+        if: matrix.target.os == 'linux'
+        run: >-
+          cmake -S . -B build -G Ninja
+          -D CLOVER_RUNTIME_MODE=desktop
+          -D CMAKE_BUILD_TYPE=Release
+          -D CMAKE_C_COMPILER=clang-${{ env.LLVM_VERSION }} -D CMAKE_CXX_COMPILER=clang++-${{ env.LLVM_VERSION }}
+          -D CLOVER_OPTIMIZE_BUILD_TESTS=ON
+          -D QQNT_SDK_GITHUB_TOKEN=${{ github.token }}
+
+      - name: Configure (macOS)
+        if: matrix.target.os == 'macos'
+        run: >-
+          cmake -S . -B build -G Ninja
+          -D CLOVER_RUNTIME_MODE=desktop
+          -D CMAKE_BUILD_TYPE=Release
+          -D CMAKE_C_COMPILER=clang -D CMAKE_CXX_COMPILER=clang++
+          -D CMAKE_OSX_ARCHITECTURES=${{ matrix.target.arch == 'arm64' && 'arm64' || 'x86_64' }}
+          -D CLOVER_OPTIMIZE_BUILD_TESTS=ON
+          -D QQNT_SDK_GITHUB_TOKEN=${{ github.token }}
+
+      - name: Build
+        run: cmake --build build ${{ matrix.target.os == 'macos' && (matrix.target.arch == 'arm64' && '--parallel 3' || '--parallel 4') || '' }}
+
+      - name: Run self-tests
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Verify package (Windows)
+        if: matrix.target.os == 'windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = "build/dist/${{ env.PLUGIN_NAME }}"
+          $manifest = Get-Content "$dir/clover.json" -Raw -Encoding utf8 | ConvertFrom-Json
+          foreach ($p in $manifest.plugins) {
+            foreach ($prop in @('entry', 'rendererEntry')) {
+              $val = $p.$prop
+              if ($val) {
+                $target = Join-Path $dir $val
+                if (-not (Test-Path $target)) {
+                  throw "Missing staged manifest entry: $target"
+                }
+              }
+            }
+          }
+          $dll = "$dir/${{ env.PLUGIN_NAME }}.dll"
+          $rendererDll = "$dir/${{ env.PLUGIN_NAME }}Renderer.dll"
+          $exports = & llvm-readobj --coff-exports $dll | Out-String
+          if ($exports -notmatch 'Name:\s*clovernt_plugin_load') {
+            throw "clovernt_plugin_load export not found in $dll"
+          }
+          $imports = & llvm-readobj --coff-imports $dll | Out-String
+          if ($imports -match 'Name:\s*CloverLoader\.dll') {
+            throw "Forbidden CloverLoader.dll import found in $dll"
+          }
+          $rendererImports = & llvm-readobj --coff-imports $rendererDll | Out-String
+          if ($rendererImports -match 'Name:\s*(CloverCore|CloverLoader)\.dll') {
+            throw "Forbidden CloverCore/CloverLoader import found in $rendererDll"
+          }
+
+      - name: Strip & verify package (Linux)
+        if: matrix.target.os == 'linux'
+        run: |
+          set -euo pipefail
+          dir="build/dist/${{ env.PLUGIN_NAME }}"
+          so="${dir}/${{ env.PLUGIN_NAME }}.so"
+          test -f "$so"
+          test -s "${dir}/main.js"
+          test -s "${dir}/renderer.js"
+          python3 -c '
+          import json, os, sys
+          d = sys.argv[1]
+          m = json.load(open(os.path.join(d, "clover.json"), encoding="utf-8"))
+          for p in m["plugins"]:
+              for k in ("entry", "rendererEntry"):
+                  if p.get(k) and not os.path.isfile(os.path.join(d, p[k])):
+                      raise SystemExit("Missing staged file: " + p[k])
+          ' "$dir"
+          strip --strip-unneeded "$so"
+          nm -D --defined-only "$so" | grep -q "clovernt_plugin_load"
+
+      - name: Strip, sign & verify package (macOS)
+        if: matrix.target.os == 'macos'
+        run: |
+          set -euo pipefail
+          dir="build/dist/${{ env.PLUGIN_NAME }}"
+          dylib="${dir}/${{ env.PLUGIN_NAME }}.dylib"
+          test -f "$dylib"
+          test -s "${dir}/main.js"
+          test -s "${dir}/renderer.js"
+          python3 -c '
+          import json, os, sys
+          d = sys.argv[1]
+          m = json.load(open(os.path.join(d, "clover.json"), encoding="utf-8"))
+          for p in m["plugins"]:
+              for k in ("entry", "rendererEntry"):
+                  if p.get(k) and not os.path.isfile(os.path.join(d, p[k])):
+                      raise SystemExit("Missing staged file: " + p[k])
+          ' "$dir"
+          strip -x "$dylib" || true
+          codesign --force --sign - --timestamp=none "$dylib"
+          nm -gU "$dylib" | grep -Eq ' _?clovernt_plugin_load$'
+
+      - name: Upload plugin
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.PLUGIN_NAME }}-${{ matrix.target.slot }}
+          path: build/dist/
+          if-no-files-found: error
+
+  release:
+    name: Release
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      PLUGIN_NAME: ${{ needs.build.outputs.plugin_name }}
+    steps:
+      - name: Download platform artifacts
+        uses: actions/download-artifact@v7
+        with:
+          pattern: ${{ env.PLUGIN_NAME }}-*
+          path: artifacts
+
+      - name: Package & publish release
+        run: |
+          set -euo pipefail
+          rm -rf "artifacts/${PLUGIN_NAME}-js-bundle"
+          out_dir="$(pwd)/release"
+          mkdir -p "$out_dir"
+          for dir in artifacts/"${PLUGIN_NAME}"-*/; do
+            name="$(basename "$dir")"
+            (cd "$dir" && zip -r "${out_dir}/${name}.zip" "${PLUGIN_NAME}")
+          done
+          (cd "$out_dir" && sha256sum ./*.zip > SHA256SUMS.txt)
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" release/*.zip release/SHA256SUMS.txt --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" release/*.zip release/SHA256SUMS.txt --generate-notes
+          fi

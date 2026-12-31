@@ -1,0 +1,24 @@
+{
+  "name": "CloverOptimize",
+  "type": "mixed",
+  "version": "0.1.0",
+  "author": "CloverNT",
+  "description": "QQNT 运行时与内存优化模块（原生堆分配器、SQLite、V8 Oilpan 页面去提交与前端调度钩子）",
+  "plugins": [
+    {
+      "id": "native",
+      "type": "native",
+      "platform": "@PLUGIN_PLATFORM@",
+      "environments": ["desktop", "headless"],
+      "entry": "@PLUGIN_ENTRY@"
+    },
+    {
+      "id": "js",
+      "type": "js",
+      "format": "esm",
+      "environments": ["desktop", "headless"],
+      "entry": "main.js",
+      "rendererEntry": "renderer.js"
+    }
+  ]
+}
